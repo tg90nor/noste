@@ -8,8 +8,12 @@
 //! no listeners yet — those arrive from M1 onwards.
 
 mod cli;
+mod core;
 mod geometry;
 mod host;
+mod launch;
+mod render;
+mod server;
 
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;

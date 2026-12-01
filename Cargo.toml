@@ -13,11 +13,34 @@ rust-version = "1.86"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
+# Nested side: wayland-server + handlers + GLES rendering + GBM allocator.
+# `wayland_frontend` covers the Smithay-supplied handlers (xdg-shell, dmabuf,
+# shm, …). `backend_gbm` and `backend_egl` are needed for the GLES renderer to
+# allocate dmabufs and bind an EGL context. `renderer_glow` picks the GLES2
+# implementation via the `glow` crate.
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+    "backend_gbm",
+    "backend_egl",
+    "renderer_glow",
+    "use_system_lib",
+] }
+
 # Event loop plumbing.
 calloop = "0.14"
 
+# Out-of-band fd handling for the renderer (libgbm / libdrm / EGL).
+gbm = "0.18"
+drm = "0.14"
+drm-ffi = "0.9"
+xkbcommon = "0.8"
+
 # CLI parsing (long-term will grow into gamescope-compat, see docs/PLAN.md §3.1).
 clap = { version = "4.6", features = ["derive"] }
+
+# Locate runtime resources (X DG_RUNTIME_DIR, /dev/dri/…, etc.).
+libc = "0.2"
+nix = { version = "0.29", default-features = false, features = ["fs", "signal"] }
 
 # Logging / diagnostics.
 tracing = "0.1"
