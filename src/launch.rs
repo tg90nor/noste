@@ -26,11 +26,22 @@ pub struct SpawnSpec {
     pub wayland_display: String,
     /// `DISPLAY=:N` — currently not set; Xwayland in M2 will define it.
     pub xdisplay: Option<String>,
+    /// Optional explicit `XDG_RUNTIME_DIR` for the child. Used when the
+    /// nested listening socket lives outside the user's `$XDG_RUNTIME_DIR`
+    /// (e.g. on a `/tmp/noste-$uid/` fallback path) so `WAYLAND_DISPLAY`
+    /// resolves against the right directory.
+    pub xdg_runtime_dir: Option<PathBuf>,
 }
 
 impl SpawnSpec {
-    /// Construct a [`SpawnSpec`] from CLI args + a chosen nested socket name.
-    pub fn from_cli(cli: &Resolved, wayland_display: String) -> Option<Self> {
+    /// Construct a [`SpawnSpec`] from CLI args + a chosen nested socket
+    /// name. `runtime_dir_override` is the directory the socket actually
+    /// lives in.
+    pub fn from_cli(
+        cli: &Resolved,
+        wayland_display: String,
+        runtime_dir_override: Option<PathBuf>,
+    ) -> Option<Self> {
         if cli.command.is_empty() {
             return None;
         }
@@ -38,6 +49,7 @@ impl SpawnSpec {
             argv: cli.command.clone(),
             wayland_display,
             xdisplay: None,
+            xdg_runtime_dir: runtime_dir_override,
         })
     }
 
@@ -45,13 +57,21 @@ impl SpawnSpec {
     /// overriding our compositor variables.
     pub fn child_env(&self) -> Vec<(OsString, OsString)> {
         let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        env.retain(|(k, _)| k != "WAYLAND_DISPLAY" && k != "DISPLAY");
+        env.retain(|(k, _)| {
+            k != "WAYLAND_DISPLAY" && k != "DISPLAY" && k != "XDG_RUNTIME_DIR"
+        });
         env.push((
             OsString::from("WAYLAND_DISPLAY"),
             OsString::from(&self.wayland_display),
         ));
         if let Some(d) = &self.xdisplay {
             env.push((OsString::from("DISPLAY"), OsString::from(d)));
+        }
+        if let Some(rd) = &self.xdg_runtime_dir {
+            env.push((
+                OsString::from("XDG_RUNTIME_DIR"),
+                rd.clone().into_os_string(),
+            ));
         }
         env
     }

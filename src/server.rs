@@ -28,6 +28,7 @@
 #![allow(dead_code)] // wired in over M1–M3
 
 use std::ffi::OsString;
+#[allow(unused_imports)]
 use std::os::unix::io::OwnedFd;
 
 use anyhow::anyhow;
@@ -365,6 +366,14 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
 }
 
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+        }
+    }
+}
+
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
@@ -394,15 +403,28 @@ pub struct NestedServer {
 }
 
 impl NestedServer {
-    /// Boot the nested Wayland display on a fresh auto-named socket in
-    /// `runtime_dir` (typically `$XDG_RUNTIME_DIR`).
+    /// Boot the nested Wayland display on a fresh auto-named socket.
+    ///
+    /// Resolves the runtime dir itself — first tries
+    /// `$XDG_RUNTIME_DIR`, and if that filesystem rejects new entries,
+    /// falls back to a writable per-uid scratch directory
+    /// (`/tmp/noste-$uid/`). The `BindOutcome` returned to the caller
+    /// tells whether the canonical XDG path was used; the absolute dir
+    /// is included so the spawned child can be told
+    /// `XDG_RUNTIME_DIR=/tmp/noste-$uid` to resolve `WAYLAND_DISPLAY`
+    /// correctly in fallback mode.
     pub fn bind(
-        runtime_dir: &std::path::Path,
         seat_name: &str,
         main_device_dir: &str,
         formats: &[(Fourcc, Modifier)],
         game_size: (u32, u32),
-    ) -> anyhow::Result<(Self, SmithayState, DisplayHandle)> {
+    ) -> anyhow::Result<(
+        Self,
+        SmithayState,
+        DisplayHandle,
+        BindOutcome,
+        std::path::PathBuf,
+    )> {
         let display: Display<SmithayState> = Display::new().map_err(|e| {
             anyhow!("wayland_server::Display::new failed: {e}")
         })?;
@@ -411,31 +433,90 @@ impl NestedServer {
         let mut smithay_state = SmithayState::new(&dh, seat_name, main_device_dir, formats, game_size);
         smithay_state.install_output(&dh, NESTED_OUTPUT_NAME, game_size.0, game_size.1);
 
-        let socket_name = socket_basename_for(runtime_dir, "noste")
-            .ok_or_else(|| anyhow!("could not fit a free noste-N listening socket in {runtime_dir:?}"))?;
-        let socket = ListeningSocket::bind(&socket_name).map_err(|e| {
-            anyhow!("could not bind socket {socket_name:?}: {e}")
+        // Probe the runtime dir ourselves (so the bool survives), then
+        // bind the socket under the chosen dir.
+        let (dir, used_fallback) = default_socket_dir();
+        let (basename, socket) = socket_with_basename(&dir, "noste").ok_or_else(|| {
+            anyhow!(
+                "could not fit a free noste-N listening socket under {dir:?} \
+                 after a writable-directory probe succeeded"
+            )
         })?;
-        info!(socket_name, "nested Wayland display is listening");
 
-        Ok((Self {
-            display,
-            socket,
-            socket_name,
-        }, smithay_state, dh))
+        let outcome = if used_fallback {
+            info!(
+                socket_name = %basename,
+                fallback_dir = %dir.display(),
+                "nested Wayland display is listening on a fallback runtime dir"
+            );
+            BindOutcome::FallbackRuntime
+        } else {
+            info!(
+                socket_name = %basename,
+                runtime_dir = %dir.display(),
+                "nested Wayland display is listening"
+            );
+            BindOutcome::StandardRuntime
+        };
+
+        // In standard mode we want the child to use its inherited
+        // XDG_RUNTIME_DIR (no override); only the fallback dir needs an
+        // explicit override value.
+        let override_dir = if used_fallback {
+            dir.clone()
+        } else {
+            std::path::PathBuf::new()
+        };
+
+        Ok((
+            Self {
+                display,
+                socket,
+                socket_name: basename,
+            },
+            smithay_state,
+            dh,
+            outcome,
+            override_dir,
+        ))
     }
 }
 
-/// Loop until a free `noste-N` socket name is found. Returns the **basename**
-/// (without `runtime_dir/`) — `ListeningSocket::bind` joins with XDG_RUNTIME_DIR
-/// internally when given a relative name.
-fn socket_basename_for(runtime_dir: &std::path::Path, base: &str) -> Option<String> {
-    let _ = runtime_dir;
+/// Whether the bound listening socket lives under the user's
+/// `$XDG_RUNTIME_DIR` or our writable fallback. Diagnostic only; the
+/// boot path itself uses [`default_socket_dir`] to pick the actual dir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindOutcome {
+    /// Socket lives under `$XDG_RUNTIME_DIR`. The child can find it
+    /// with the unmodified inherited environment.
+    StandardRuntime,
+    /// Socket lives under our `/tmp/noste-$uid/` fallback. The child
+    /// must be spawned with `XDG_RUNTIME_DIR` set to that directory so
+    /// `WAYLAND_DISPLAY=noste-N` resolves correctly.
+    FallbackRuntime,
+}
+
+/// Loop until a free `noste-N` socket name is found in `dir`. Uses
+/// [`ListeningSocket::bind_absolute`] directly so we can pick any
+/// writable directory, including `/tmp/noste-$uid` on systems whose
+/// `$XDG_RUNTIME_DIR` was remounted read-only after Wayland brought
+/// itself up. The caller is responsible for telling the spawned child
+/// the corresponding `XDG_RUNTIME_DIR` in the fallback case so that
+/// `WAYLAND_DISPLAY=noste-N` resolves against the same path we used.
+pub(crate) fn socket_with_basename(
+    dir: &std::path::Path,
+    base: &str,
+) -> Option<(String, ListeningSocket)> {
     for i in 0..1024 {
         let candidate = format!("{base}-{i}");
-        match ListeningSocket::bind(&candidate) {
-            Ok(_) => return Some(candidate),
-            Err(_) => continue,
+        let path = dir.join(&candidate);
+        match ListeningSocket::bind_absolute(path) {
+            Ok(s) => return Some((candidate, s)),
+            Err(e) => tracing::trace!(
+                candidate,
+                error = %e,
+                "trying next noste-N name"
+            ),
         }
     }
     None
@@ -457,19 +538,71 @@ fn dev_id_for_path(path: &str) -> libc::dev_t {
     h.finish() as libc::dev_t
 }
 
-/// Helper to make `&mut std::path::Path` work where `ListeningSocket` wants
-/// `S: AsRef<OsStr>`. We mostly pass `&Path` which works.
-pub fn default_runtime_dir() -> std::path::PathBuf {
-    let raw = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("/tmp"));
-    std::path::PathBuf::from(raw)
+/// Returns the directory where we should place the nested Wayland
+/// listening socket, plus a `bool` that is `true` when we had to fall
+/// back to a `/tmp/noste-$uid/` scratch dir.
+///
+/// Prefer `$XDG_RUNTIME_DIR` (the canonical Wayland place) if a probe
+/// write succeeds; otherwise pick the per-uid fallback so we can still
+/// bring up the nested display on systems where the user's runtime dir
+/// was remounted read-only after Wayland brought itself up. The
+/// listening socket and the client must agree on the directory: in
+/// fallback mode the launched child receives `XDG_RUNTIME_DIR=/tmp/noste-$uid`
+/// alongside `WAYLAND_DISPLAY=noste-N` so the relative name resolves
+/// against the right inode.
+pub fn default_socket_dir() -> (std::path::PathBuf, bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if let Some(raw) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = std::path::PathBuf::from(&raw);
+        if is_writable(&candidate) {
+            return (candidate, false);
+        }
+    }
+    let uid = current_uid();
+    let fallback = std::path::PathBuf::from(format!("/tmp/noste-{uid}"));
+    let _ = std::fs::create_dir_all(&fallback);
+    if is_writable(&fallback) {
+        return (fallback, true);
+    }
+    // Last-ditch: same path; caller will surface the actual bind error
+    // with the libwayland error string.
+    (fallback, true)
 }
 
-// Keep the `_render` symbol alive so unused-import warnings do not silence
-// anything we will need shortly.
-#[allow(dead_code)]
-fn _render<T>(_: T) {}
+fn is_writable(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    let owner_writable = meta.permissions().mode() & 0o200 != 0;
+    let owned = meta.uid() == current_uid();
+    if !(owner_writable && owned) {
+        return false;
+    }
+    let probe = dir.join(format!(
+        "noste-probe-{}.tmp",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
-#[allow(dead_code)]
-const _: () = (); // file-structure nil (suppress empty-file lint if needed)
+fn current_uid() -> u32 {
+    std::env::var("UID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| unsafe { libc::getuid() })
+}

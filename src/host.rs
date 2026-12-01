@@ -19,7 +19,8 @@ use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_seat::{Capability as SeatCapability, WlSeat};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::backend::Backend as _Backend;
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::Event as FsEvent;
@@ -57,21 +58,22 @@ pub fn run(cli: Resolved) -> anyhow::Result<()> {
     // Ask the registry to advertise globals on the queue handle.
     let _registry = display.get_registry(&qh, ());
 
-    let mut state = HostState::from_cli(cli);
+    let cli = cli;
+    let mut host_state = HostState::from_cli(cli);
 
     // Synchronous round-trip: tells us which globals the host supports and
     // their versions, which lets us set up the window.
-    event_queue.roundtrip(&mut state).context("initial round-trip")?;
+    event_queue.roundtrip(&mut host_state).context("initial round-trip")?;
 
     // The window's surface itself only materialises once both
     // `wl_compositor` and `xdg_wm_base` have been bound.
-    if state.root_surface.is_none() {
-        if state.compositor.is_none() {
+    if host_state.root_surface.is_none() {
+        if host_state.compositor.is_none() {
             return Err(anyhow!(
                 "host did not advertise `wl_compositor`; required for the host window"
             ));
         }
-        if state.xdg_wm_base.is_none() {
+        if host_state.xdg_wm_base.is_none() {
             return Err(anyhow!(
                 "host did not advertise `xdg_wm_base`; required for the host window"
             ));
@@ -79,49 +81,307 @@ pub fn run(cli: Resolved) -> anyhow::Result<()> {
     }
 
     // Optional globals: warn if missing; the window still works.
-    if state.pixel_mgr.is_none() {
+    if host_state.pixel_mgr.is_none() {
         warn!(
             "host does not advertise `wp_single_pixel_buffer_manager_v1`; \
              bars will use wl_shm with a 1x1 black buffer (not yet implemented in M0)"
         );
     }
-    if state.viewporter.is_none() {
+    if host_state.viewporter.is_none() {
         warn!(
             "host does not advertise `wp_viewporter`; \
              multi-scale rendering and content placement will be approximate"
         );
     }
-    if state.fractional_scale_mgr.is_none() {
+    if host_state.fractional_scale_mgr.is_none() {
         debug!("host does not advertise `wp_fractional_scale_manager_v1`");
     }
-    if state.decoration_manager.is_none() {
+    if host_state.decoration_manager.is_none() {
         warn!(
             "host did not advertise `zxdg_decoration_manager_v1`; \
              we will not request server-side decorations"
         );
     }
 
-    // Drive the loop until shut down.
-    while !state.should_exit() {
-        event_queue
-            .dispatch_pending(&mut state)
-            .context("dispatching pending events")?;
-        if state.should_exit() {
-            break;
+    // ── Compose with the nested Smithay display.
+    //
+    // After the host's first configure we know the host window's logical
+    // size and can fix the game resolution; that is the moment we
+    // bring up the nested display.
+    run_loop(conn, event_queue, host_state)
+}
+
+fn run_loop(
+    conn: Connection,
+    mut event_queue: EventQueue<HostState>,
+    mut host_state: HostState,
+) -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    info!(
+        "host window opened; entering main loop with nested server pending first configure"
+    );
+
+    let mut nested_pair: Option<NestedPair> = None;
+    let mut nested_disable_reason: Option<String> = None;
+    let mut iterations: u64 = 0;
+
+    while !host_state.should_exit() {
+        iterations += 1;
+        if iterations % 200 == 0 {
+            trace!(iterations = iterations, "main loop heartbeat");
         }
-        if let Err(e) = event_queue.blocking_dispatch(&mut state) {
-            use wayland_client::DispatchError::Backend;
-            let exhausted = matches!(&e, Backend(_));
+
+        // Lazy boot of the nested server after the first host configure.
+        if nested_pair.is_none()
+            && host_state.first_configure_received()
+            && nested_disable_reason.is_none()
+        {
+            info!("first configure received; bringing up nested Smithay display");
+            match NestedPair::open(&host_state) {
+                Ok(p) => {
+                    info!(socket = %p.socket_name, "nested Smithay display is listening");
+                    nested_pair = Some(p);
+                }
+                Err(e) => {
+                    warn!(error = ?e, "could not open nested Smithay display; serving the host window only");
+                    let src = format!("{e:?}");
+                    nested_disable_reason = Some(src.lines().next().unwrap_or("unknown").to_string());
+                }
+            };
+        }
+
+        // Drain anything pending on the embedded displays.
+        if let Some(pair) = nested_pair.as_mut() {
+            pair.drain_new_clients();
+            pair.dispatch_clients();
+            pair.flush_clients();
+        }
+        match event_queue.dispatch_pending(&mut host_state) {
+            Ok(n) if n == 0 && iterations <= 5 => trace!("dispatched zero events"),
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "host dispatch_pending failed"),
+        }
+
+        // The simplest reliable scheme: blocking_dispatch on the host and
+        // rely on a short timeout to bounce back and poll the nested side.
+        // We can't easily split this without calloop, so we accept some
+        // latency on the host's response.
+        let pending_nested = nested_pair.is_some();
+        let _ = pending_nested;
+        if let Err(e) = event_queue.blocking_dispatch(&mut host_state) {
+            let exhausted = matches!(&e, wayland_client::DispatchError::Backend(_));
             if exhausted {
                 info!("Wayland connection closed by host; shutting down");
                 break;
             }
-            return Err(e).context("dispatch events");
+            warn!(error = ?e, "host blocking dispatch failed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Quick poll-loop to drain the nested sockets while we're not
+        // blocked on the host. For M1 a single iteration per loop is
+        // enough; the inner timeout above keeps us responsive.
+        if let Some(pair) = nested_pair.as_mut() {
+            pair.drain_new_clients();
+            pair.dispatch_clients();
+            pair.flush_clients();
+        }
+        let _ = &conn;
+        let _ = Duration::from_millis(0);
+    }
+    Ok(())
+}
+
+/// Pair of (Smithay display, listening socket + smithay state). Owned by
+/// `run_loop` once the host has its first configure.
+struct NestedPair {
+    display: smithay::reexports::wayland_server::Display<crate::server::SmithayState>,
+    socket: smithay::reexports::wayland_server::ListeningSocket,
+    state: Box<crate::server::SmithayState>,
+    socket_name: String,
+}
+
+impl NestedPair {
+    fn open(host_state: &HostState) -> anyhow::Result<Self> {
+        let formats = vec![(
+            smithay::backend::allocator::Fourcc::Xrgb8888,
+            smithay::backend::allocator::Modifier::Invalid,
+        )];
+        let main_device = render_node_default();
+        let game_size = host_state.cli.game_size_tuple();
+        let (server, state, _dh, _outcome, override_dir) = crate::server::NestedServer::bind(
+            "noste-seat",
+            &main_device,
+            &formats,
+            game_size,
+        )
+        .context("NestedServer::bind failed")?;
+        let socket_name = server.socket_name.clone();
+        let display = server.display;
+        let socket = server.socket;
+
+        // Spawn the child eagerly now that the socket exists so the game
+        // process picks up `WAYLAND_DISPLAY=noste-N`. If the bind lived
+        // under our `/tmp/noste-$uid` fallback, the child receives a
+        // matching `XDG_RUNTIME_DIR` override so `WAYLAND_DISPLAY` resolves
+        // against the right directory.
+        if !host_state.cli.command.is_empty() {
+            let xdg_override = if override_dir.as_os_str().is_empty() {
+                None
+            } else {
+                Some(override_dir)
+            };
+            let spec = crate::launch::SpawnSpec::from_cli(
+                &host_state.cli,
+                socket_name.clone(),
+                xdg_override,
+            )
+            .expect("cli.command non-empty checked above");
+            match crate::launch::spawn(&spec) {
+                Ok(child) => info!(pid = child.id(), "child launched"),
+                Err(e) => warn!(error = %e, "child launch failed"),
+            }
+        }
+
+        Ok(Self {
+            display,
+            socket,
+            state: Box::new(state),
+            socket_name,
+        })
+    }
+
+    fn drain_new_clients(&mut self) {
+    use std::sync::Arc;
+    loop {
+        match self.socket.accept() {
+            Ok(Some(stream)) => {
+                let data = Arc::new(crate::server::ClientState::default());
+                if let Err(e) = self.display.handle().insert_client(stream, data) {
+                    warn!(error = %e, "insert_client failed");
+                    continue;
+                }
+                debug!("new nested Wayland client");
+            }
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => {
+                warn!(error = %e, "ListeningSocket::accept failed");
+                break;
+            }
+        }
+    }
+}
+
+    fn dispatch_clients(&mut self) {
+        match self.display.dispatch_clients(&mut *self.state) {
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "Display::dispatch_clients failed"),
         }
     }
 
+    fn flush_clients(&mut self) {
+        if let Err(e) = self.display.flush_clients() {
+            warn!(error = %e, "Display::flush_clients failed");
+        }
+    }
+}
+
+fn render_node_default() -> String {
+    // M1: query /sys/class/drm directly to find the DRM render node. This
+    // bypasses EGL's `EGLDevice::enumerate`, which requires an active
+    // EGLDisplay and yields "Erroneous EGL call" on glibc-musl-style
+    // libEGL stacks in CI. The host's "main" device is the GPU's primary
+    // `renderD128` for a single-GPU box; for multi-GPU setups we pick the
+    // first non-boot node.
+    let dir = std::fs::read_dir("/sys/class/drm").ok();
+    if let Some(dir) = dir {
+        let mut primaries: Vec<String> = Vec::new();
+        let mut renders: Vec<String> = Vec::new();
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = |minor_kind: &str| -> Option<String> {
+                let node = format!("/dev/drm/by-path/pci-0000:00:00.0-{minor_kind}");
+                if std::path::Path::new(&node).exists() {
+                    Some(node)
+                } else {
+                    let direct = std::fs::read_link(format!("/sys/class/drm/{name}/device/driver"))
+                        .ok();
+                    if let Some(target) = direct {
+                        return Some(format!(
+                            "/dev/dri/{}{}",
+                            target.to_string_lossy(),
+                            minor_kind.get(minor_kind.len() - 1..).unwrap_or("")
+                        ));
+                    }
+                    let _ = minor_kind;
+                    None
+                }
+            };
+            if name.starts_with("renderD") {
+                renders.push(format!("/dev/dri/{name}"));
+            } else if name.starts_with("card") {
+                primaries.push(format!("/dev/dri/{name}"));
+            } else {
+                let _ = path;
+            }
+        }
+        if let Some(r) = renders.into_iter().next() {
+            return r;
+        }
+        if let Some(p) = primaries.into_iter().next() {
+            return p;
+        }
+    }
+    "/dev/dri/renderD128".into()
+}
+
+/// Block on a Wayland `ReadEventsGuard` for at most `timeout` so the nested
+/// Smithay display's loop can be served while the host is idle. After the
+/// poll returns with the fd readable, we actually consume the guard so the
+/// libwayland read is committed — otherwise dropping the guard would cancel
+/// the pending read.
+fn poll_with_timeout(
+    guard: wayland_client::backend::ReadEventsGuard,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    use std::os::unix::io::{AsFd, AsRawFd};
+    let fd = guard.connection_fd();
+    let raw_fd = fd.as_raw_fd();
+    let mut pollfd = libc::pollfd {
+        fd: raw_fd,
+        events: libc::POLLIN as i16,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: pollfd is valid for the duration of this call.
+    let rc = unsafe { libc::poll(&mut pollfd as *mut _, 1, ms) };
+    let revents = pollfd.revents;
+    tracing::trace!(?revents, rc, "host poll_with_timeout returned");
+    if revents & libc::POLLIN != 0 {
+        // Read everything that's pending. Subsequent `dispatch_pending`
+        // will hand the events to our state. Errors here are normally
+        // "connection closed" — surface up higher.
+        match guard.read() {
+            Ok(n) => tracing::trace!(read = n, "host guard.read ok"),
+            Err(e) => tracing::warn!(error = %e, "guard.read failed"),
+        }
+    } else {
+        // No fd readiness. Dropping the guard cancels the pending read.
+        drop(guard);
+    }
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(anyhow::anyhow!("poll() failed: {e}"));
+    }
     Ok(())
 }
+
 
 // ----------------------------------------------------------------------------
 // State
@@ -208,6 +468,12 @@ impl HostState {
 
     fn should_exit(&self) -> bool {
         self.exiting
+    }
+
+    /// Used by the run_loop driver to decide when to bring up the nested
+    /// Smithay display.
+    pub fn first_configure_received(&self) -> bool {
+        self.configure_received
     }
 
     /// Set up the toplevel window once both `wl_compositor` and

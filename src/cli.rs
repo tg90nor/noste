@@ -114,6 +114,7 @@ struct ParsedArgs {
 /// Resolved configuration handed to the runtime.
 #[derive(Debug)]
 #[allow(dead_code)] // many fields are wired in by M1+
+#[allow(clippy::manual_non_exhaustive)] // see `default()` for the receiver
 pub struct Resolved {
     /// Should we set fullscreen on the toplevel right after the initial
     /// configure?
@@ -135,6 +136,13 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// `(game_w, game_h)` as unsigned `(u32, u32)`. `(0, 0)` is returned
+    /// when the user did not pass `-w`/`-h` and we have not yet observed
+    /// the first host configure (PLAN §3.2).
+    pub fn game_size_tuple(&self) -> (u32, u32) {
+        (self.game_size.0.max(0) as u32, self.game_size.1.max(0) as u32)
+    }
+
     /// Parse the process arguments and validate them.
     pub fn parse() -> Result<Self, CliError> {
         // Split argv around `--`: everything before is parsed strictly by
