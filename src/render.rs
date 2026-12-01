@@ -7,6 +7,8 @@
 //! [`GlesRenderer`] fed by a single EGL context bound to a GBM device. M7
 //! widens this with a direct-passthrough path (no copy on the GPU).
 
+#![allow(dead_code)] // wired in over M1+
+
 use std::os::unix::io::OwnedFd;
 
 use smithay::backend::{

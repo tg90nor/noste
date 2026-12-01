@@ -27,7 +27,6 @@
 
 #![allow(dead_code)] // wired in over M1–M3
 
-use std::ffi::OsString;
 #[allow(unused_imports)]
 use std::os::unix::io::OwnedFd;
 
@@ -551,8 +550,6 @@ fn dev_id_for_path(path: &str) -> libc::dev_t {
 /// alongside `WAYLAND_DISPLAY=noste-N` so the relative name resolves
 /// against the right inode.
 pub fn default_socket_dir() -> (std::path::PathBuf, bool) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
     if let Some(raw) = std::env::var_os("XDG_RUNTIME_DIR") {
         let candidate = std::path::PathBuf::from(&raw);
         if is_writable(&candidate) {

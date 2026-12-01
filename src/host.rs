@@ -20,7 +20,6 @@ use wayland_client::protocol::wl_seat::{Capability as SeatCapability, WlSeat};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::backend::Backend as _Backend;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -338,50 +337,6 @@ fn render_node_default() -> String {
         }
     }
     "/dev/dri/renderD128".into()
-}
-
-/// Block on a Wayland `ReadEventsGuard` for at most `timeout` so the nested
-/// Smithay display's loop can be served while the host is idle. After the
-/// poll returns with the fd readable, we actually consume the guard so the
-/// libwayland read is committed — otherwise dropping the guard would cancel
-/// the pending read.
-fn poll_with_timeout(
-    guard: wayland_client::backend::ReadEventsGuard,
-    timeout: std::time::Duration,
-) -> anyhow::Result<()> {
-    use std::os::unix::io::{AsFd, AsRawFd};
-    let fd = guard.connection_fd();
-    let raw_fd = fd.as_raw_fd();
-    let mut pollfd = libc::pollfd {
-        fd: raw_fd,
-        events: libc::POLLIN as i16,
-        revents: 0,
-    };
-    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-    // SAFETY: pollfd is valid for the duration of this call.
-    let rc = unsafe { libc::poll(&mut pollfd as *mut _, 1, ms) };
-    let revents = pollfd.revents;
-    tracing::trace!(?revents, rc, "host poll_with_timeout returned");
-    if revents & libc::POLLIN != 0 {
-        // Read everything that's pending. Subsequent `dispatch_pending`
-        // will hand the events to our state. Errors here are normally
-        // "connection closed" — surface up higher.
-        match guard.read() {
-            Ok(n) => tracing::trace!(read = n, "host guard.read ok"),
-            Err(e) => tracing::warn!(error = %e, "guard.read failed"),
-        }
-    } else {
-        // No fd readiness. Dropping the guard cancels the pending read.
-        drop(guard);
-    }
-    if rc < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.kind() == std::io::ErrorKind::Interrupted {
-            return Ok(());
-        }
-        return Err(anyhow::anyhow!("poll() failed: {e}"));
-    }
-    Ok(())
 }
 
 
