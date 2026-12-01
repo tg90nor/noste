@@ -43,11 +43,23 @@ src/
   main.rs        # entry point
   cli.rs         # clap-arg parsing; gamescope-compatible subset
   geometry.rs    # pure fit/integer scale routines (used in M1+)
-  host.rs        # M0 host window: xdg-shell + decorations + viewporter + fractional-scale
+  core.rs        # cross-cutting state shared by host + server + render (M1+)
+  host.rs        # host window + nested-display loop (M0+M1)
+  server.rs      # Smithay nested compositor bring-up + dispatch tables (M1+)
+  render.rs      # EGL/GBM GLES renderer with triple-buffered dmabuf pool (M1+)
+  launch.rs      # child-process env handling + spawn (M1+M2)
 docs/
   PLAN.md
   ARCHITECTURE.md
 ```
+
+## Milestone status
+
+| M# | Status | Notes |
+|----|--------|-------|
+| M0 | shipped (`f8fa7b5`) | host window with xdg-shell + SSD + viewporter + fractional scale + fullscreen |
+| M1 | in progress (`0ca11ea`) | Smithay nested display comes up, child spawned with the new socket; render + key/pointer forwarding still missing |
+| M2+ | open | Xwayland, full input plumbing, GPU composite, hybrid passthrough |
 
 License: MIT.
 

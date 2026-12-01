@@ -18,6 +18,7 @@ use wayland_client::protocol::wl_keyboard::{self, KeyState as WlKeyState, WlKeyb
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_seat::{Capability as SeatCapability, WlSeat};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::backend::Backend as _Backend;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
@@ -37,6 +38,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::{Event as ToplevelEvent
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{Event as WmBaseEvent, XdgWmBase};
 
 use crate::cli::Resolved;
+use crate::geometry::{layout as compute_layout, Layout};
 
 // Linux evdev keycodes. We match Super (Command / Windows key) and the
 // alpha-row "F" key by raw evdev codes; we don't need xkbcommon at M0.
@@ -426,6 +428,17 @@ pub struct HostState {
 
     /// `0` means neither super is down. Bits 0 and 1 track left/right.
     super_pressed_mods: u8,
+
+    /// Content (game) subsurface — placed below the root, viewport'd to the
+    /// content rect of the host window. M1 attaches a single-pixel buffer
+    /// here; M2 will swap it for either a composited dmabuf (M1/M7) or a
+    /// direct passthrough from the nested client (M7 hybrid path).
+    content_surface: Option<WlSurface>,
+    content_subsurface: Option<WlSubsurface>,
+    content_viewport: Option<WpViewport>,
+    content_buffer: Option<RootBuffer>,
+    /// Game size last seen at configure time, used to drive `geometry::layout`.
+    content_layout: Option<Layout>,
 }
 
 /// Whether the black-fill content buffer is a `wp_single_pixel_buffer_v1` 1x1
@@ -463,6 +476,11 @@ impl HostState {
             fractional_scale_obj: None,
             keyboard: None,
             super_pressed_mods: 0,
+            content_surface: None,
+            content_subsurface: None,
+            content_viewport: None,
+            content_buffer: None,
+            content_layout: None,
         }
     }
 
@@ -554,6 +572,64 @@ impl HostState {
         }
     }
 
+    /// Lazily create the content (game) subsurface, viewport, and placeholder
+    /// buffer. M1 attaches a single-pixel black inside the content rect so we
+    /// visually confirm the placement; the M2 renderer swaps that out for a
+    /// real dmabuf.
+    ///
+    /// Only treats the resource set as "fully ready" once *all four*
+    /// pieces are in place: surface, subsurface, viewport, and buffer.
+    /// Otherwise the next call will attempt creation again, which is
+    /// important because some globals (notably `wl_subcompositor` and
+    /// `wp_viewporter`) often arrive a round-trip after the first
+    /// xdg_surface::configure.
+    fn ensure_content_subsurface(&mut self, qh: &QueueHandle<Self>) {
+        if self.content_subsurface.is_some()
+            && self.content_viewport.is_some()
+            && self.content_buffer.is_some()
+        {
+            return;
+        }
+        let comp = self.compositor.clone();
+        let sub = self.subcompositor.clone();
+        let root = self.root_surface.clone();
+        let (Some(comp), Some(sub), Some(root)) = (comp, sub, root) else {
+            return;
+        };
+        if self.content_surface.is_none() {
+            let surface = comp.create_surface(qh, ());
+            self.content_surface = Some(surface);
+        }
+        let surface = self.content_surface.as_ref().unwrap();
+        if self.content_subsurface.is_none() {
+            let ss = sub.get_subsurface(surface, &root, qh, ());
+            // Sub-surfaces live *above* their parent's main surface per
+            // the Wayland spec, so the content rectangle shows the game
+            // on top of the root's black bars; the root is visible only
+            // through the letterbox / pillarbox gaps outside the rect.
+            self.content_subsurface = Some(ss);
+        }
+        if self.content_viewport.is_none() {
+            if let Some(vp) = self.viewporter.as_ref() {
+                self.content_viewport = Some(vp.get_viewport(surface, qh, ()));
+            } else {
+                return;
+            }
+        }
+        if self.content_buffer.is_none() {
+            if let Some(mgr) = self.pixel_mgr.as_ref() {
+                // 1x1 white inside the content rect — the bars still show
+                // through (because the root is opaque black underneath
+                // and our viewport maps the 1x1 to the content rect).
+                let buf =
+                    mgr.create_u32_rgba_buffer(u32::MAX, u32::MAX, u32::MAX, u32::MAX, qh, ());
+                self.content_buffer = Some(RootBuffer::SinglePixel(buf));
+            } else {
+                return;
+            }
+        }
+    }
+
     /// (Re-)commit the black frame to the host. We re-commit on every scale
     /// or size change because we have to update the viewport destination;
     /// the host requires a fresh commit to apply the change.
@@ -576,6 +652,47 @@ impl HostState {
         surface.set_opaque_region(None);
         surface.damage_buffer(0, 0, dest.0 as i32, dest.1 as i32);
         surface.commit();
+    }
+
+    /// (Re-)commit the content subsurface: position it inside the
+    /// content rect and attach the placeholder buffer, viewport'd to
+    /// the rect. We compute the rect from the current window size and
+    /// the fixed game size (PLAN §3.3).
+    fn commit_content_frame(&mut self, qh: &QueueHandle<Self>) {
+        self.ensure_content_subsurface(qh);
+        let (Some(surface), Some(viewport), Some(buffer), Some(subsurface)) = (
+            self.content_surface.as_ref(),
+            self.content_viewport.as_ref(),
+            self.content_buffer.as_ref(),
+            self.content_subsurface.as_ref(),
+        ) else {
+            return;
+        };
+        let (gw, gh) = self.cli.game_size_tuple();
+        if gw == 0 || gh == 0 {
+            return;
+        }
+        let phys = self.physical_size();
+        // Convert the physical window size back into logical pixels for the
+        // layout computation; geometry::layout works in logical space.
+        let logical_w = (phys.0 as f64 / self.scale_factor).round() as u32;
+        let logical_h = (phys.1 as f64 / self.scale_factor).round() as u32;
+        let layout = compute_layout(gw, gh, logical_w, logical_h, self.cli.scaler);
+        let (cx, cy, cw, ch) = layout.content_rect;
+        // Position the subsurface in *physical* pixels (the host will
+        // undo the host scale when reading our x/y for native placement).
+        let phys_x = (cx as f64 * self.scale_factor).round() as i32;
+        let phys_y = (cy as f64 * self.scale_factor).round() as i32;
+        let phys_w = (cw as f64 * self.scale_factor).round() as i32;
+        let phys_h = (ch as f64 * self.scale_factor).round() as i32;
+        subsurface.set_position(phys_x, phys_y);
+        viewport.set_destination(phys_w, phys_h);
+        let RootBuffer::SinglePixel(buf) = buffer;
+        surface.attach(Some(buf), 0, 0);
+        surface.set_opaque_region(None);
+        surface.damage_buffer(0, 0, phys_w, phys_h);
+        surface.commit();
+        self.content_layout = Some(layout);
     }
 
     fn set_meta_pressed(&mut self, key: u32, pressed: bool) {
@@ -718,6 +835,7 @@ impl Dispatch<XdgSurface, ()> for HostState {
             state.configure_received = true;
             state.ensure_buffer(qh);
             state.commit_black_frame();
+            state.commit_content_frame(qh);
         }
     }
 }
@@ -745,6 +863,7 @@ impl Dispatch<XdgToplevel, ()> for HostState {
                 state.apply_toplevel_state(toplevel);
                 state.ensure_buffer(qh);
                 state.commit_black_frame();
+                state.commit_content_frame(qh);
             }
             ToplevelEvent::Close => {
                 info!("host asked us to close");
@@ -802,6 +921,7 @@ impl Dispatch<WpFractionalScaleV1, ()> for HostState {
                 state.scale_factor = scale_f;
                 state.ensure_buffer(qh);
                 state.commit_black_frame();
+                state.commit_content_frame(qh);
             }
         }
     }
@@ -827,6 +947,18 @@ impl Dispatch<WlSeat, ()> for HostState {
                 }
             }
         }
+    }
+}
+
+impl Dispatch<WlSubsurface, ()> for HostState {
+    fn event(
+        _: &mut Self,
+        _: &WlSubsurface,
+        _: wayland_client::protocol::wl_subsurface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 
