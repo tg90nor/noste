@@ -50,3 +50,9 @@ docs/
 ```
 
 License: MIT.
+
+---
+
+*Built with [OpenCode](https://opencode.ai) and other agentic LLM coding
+tools; the human operator steers and reviews, the model does most of the
+typing.*
